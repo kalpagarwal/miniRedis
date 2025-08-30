@@ -1,0 +1,28 @@
+{
+  "name": "mini-redis",
+  "version": "1.0.0",
+  "description": "A Redis-like distributed database with clustering, partitioning, failover, and replication",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "test": "jest",
+    "cluster": "node examples/cluster.js",
+    "client": "node examples/client.js"
+  },
+  "keywords": ["redis", "database", "clustering", "distributed", "nosql"],
+  "author": "MiniRedis Team",
+  "license": "MIT",
+  "dependencies": {
+    "crypto": "^1.0.1",
+    "node-cron": "^3.0.2",
+    "uuid": "^9.0.0"
+  },
+  "devDependencies": {
+    "jest": "^29.5.0",
+    "nodemon": "^3.0.1"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
