@@ -1,7 +1,7 @@
 const EventEmitter = require('events');
 const net = require('net');
 const { v4: uuidv4 } = require('uuid');
-const HashRing = require('./hash-ring');
+const SlotManager = require('./slot-manager');
 
 /**
  * Cluster Manager - Handles node discovery, gossip protocol, and cluster membership
@@ -17,7 +17,7 @@ class ClusterManager extends EventEmitter {
         
         // Cluster state
         this.nodes = new Map(); // nodeId -> node info
-        this.hashRing = new HashRing(config.virtualNodes || 150);
+        this.slotManager = new SlotManager();
         this.isClusterEnabled = config.cluster !== false;
         this.seedNodes = config.seedNodes || [];
         
@@ -78,7 +78,12 @@ class ClusterManager extends EventEmitter {
     async start() {
         if (!this.isClusterEnabled) {
             this.state = 'active';
-            this.hashRing.addNode(this.nodeId);
+            this.slotManager.addNode(this.nodeId, {
+                host: this.host,
+                port: this.port
+            });
+            // Auto-assign all slots to single node
+            this.slotManager.assignSlots(this.nodeId, 0, 16383);
             return;
         }
 
@@ -273,8 +278,16 @@ class ClusterManager extends EventEmitter {
         
         if (!existingNode || existingNode.lastSeen < nodeInfo.lastSeen) {
             this.nodes.set(nodeInfo.id, { ...nodeInfo, lastSeen: Date.now() });
-            this.hashRing.addNode(nodeInfo.id);
+            this.slotManager.addNode(nodeInfo.id, {
+                host: nodeInfo.host,
+                port: nodeInfo.port
+            });
             this.lastSeen.set(nodeInfo.id, Date.now());
+            
+            // Auto-distribute slots if this is a new node joining
+            if (this.slotManager.getUnassignedSlots().length > 0) {
+                this.slotManager.autoDistributeSlots();
+            }
             
             this.emit('nodeJoined', nodeInfo);
             console.log(`Node added to cluster: ${nodeInfo.id} (${nodeInfo.host}:${nodeInfo.port})`);
@@ -286,9 +299,14 @@ class ClusterManager extends EventEmitter {
         if (this.nodes.has(nodeId)) {
             const nodeInfo = this.nodes.get(nodeId);
             this.nodes.delete(nodeId);
-            this.hashRing.removeNode(nodeId);
+            this.slotManager.removeNode(nodeId);
             this.lastSeen.delete(nodeId);
             this.connections.delete(nodeId);
+            
+            // Redistribute slots among remaining nodes
+            if (this.nodes.size > 0) {
+                this.slotManager.autoDistributeSlots();
+            }
             
             this.emit('nodeLeft', nodeInfo);
             console.log(`Node removed from cluster: ${nodeId}`);
@@ -431,13 +449,14 @@ class ClusterManager extends EventEmitter {
 
     // Check if this node is responsible for a key
     isResponsibleForKey(key) {
-        const responsibleNode = this.hashRing.getNode(key);
+        const responsibleNode = this.slotManager.getNodeForKey(key);
         return responsibleNode === this.nodeId;
     }
 
     // Route command to responsible node
     async routeCommand(command, key) {
-        const responsibleNode = this.hashRing.getNode(key);
+        const slot = this.slotManager.keyToSlot(key);
+        const responsibleNode = this.slotManager.getNodeForSlot(slot);
         
         if (responsibleNode === this.nodeId) {
             throw new Error('Command should be handled locally');
@@ -451,7 +470,7 @@ class ClusterManager extends EventEmitter {
         // For now, return a redirect response (like Redis MOVED)
         return {
             error: 'MOVED',
-            slot: this.hashRing.getSlotForKey(key),
+            slot: slot,
             host: nodeInfo.host,
             port: nodeInfo.port
         };
@@ -478,8 +497,8 @@ class ClusterManager extends EventEmitter {
         
         for (const nodeInfo of this.nodes.values()) {
             const isSelf = nodeInfo.id === this.nodeId;
-            const ranges = this.hashRing.getNodeRange(nodeInfo.id) || [];
-            const slots = ranges.map(range => `${range.start}-${range.end}`).join(',');
+            const nodeSlots = this.slotManager.getSlotsForNode(nodeInfo.id);
+            const slotRanges = this.formatSlotRanges(nodeSlots);
             
             result.push({
                 id: nodeInfo.id,
@@ -488,37 +507,45 @@ class ClusterManager extends EventEmitter {
                 master: nodeInfo.id,
                 ping_sent: 0,
                 pong_recv: nodeInfo.lastSeen,
-                config_epoch: Date.now(),
+                config_epoch: this.slotManager.configEpoch,
                 link_state: 'connected',
-                slots: slots
+                slots: slotRanges
             });
         }
         
         return result;
     }
-
-    // Get slot assignments
-    getSlots() {
-        const slots = [];
+    
+    // Format slots into ranges for display
+    formatSlotRanges(slots) {
+        if (!slots || slots.size === 0) return '';
         
-        for (let i = 0; i < 16384; i++) {
-            const nodeId = this.hashRing.getNodeForSlot(i);
-            const nodeInfo = this.nodes.get(nodeId);
-            
-            if (nodeInfo) {
-                slots.push([
-                    i, i, // slot range
-                    [nodeInfo.host, nodeInfo.port, nodeInfo.id]
-                ]);
+        const sortedSlots = Array.from(slots).sort((a, b) => a - b);
+        const ranges = [];
+        let start = sortedSlots[0];
+        let end = sortedSlots[0];
+        
+        for (let i = 1; i < sortedSlots.length; i++) {
+            if (sortedSlots[i] === end + 1) {
+                end = sortedSlots[i];
+            } else {
+                ranges.push(start === end ? `${start}` : `${start}-${end}`);
+                start = end = sortedSlots[i];
             }
         }
         
-        return slots;
+        ranges.push(start === end ? `${start}` : `${start}-${end}`);
+        return ranges.join(',');
+    }
+
+    // Get slot assignments
+    getSlots() {
+        return this.slotManager.getClusterSlots();
     }
 
     // Get key slot
     getKeySlot(key) {
-        return this.hashRing.getSlotForKey(key);
+        return this.slotManager.keyToSlot(key);
     }
 
     // Get cluster statistics
@@ -528,8 +555,7 @@ class ClusterManager extends EventEmitter {
             state: this.state,
             totalNodes: this.nodes.size,
             activeNodes: Array.from(this.nodes.values()).filter(n => n.state === 'active').length,
-            hashRingStats: this.hashRing.getStats(),
-            loadDistribution: this.hashRing.getLoadDistribution(),
+            slotStats: this.slotManager.getStats(),
             connections: this.connections.size
         };
     }
@@ -574,8 +600,15 @@ class ClusterManager extends EventEmitter {
 
     // Get replication nodes for a key
     getReplicationNodes(key, replicationFactor = 2) {
-        const allNodes = this.hashRing.getNodes(key, replicationFactor + 1);
-        return allNodes.filter(nodeId => nodeId !== this.nodeId).slice(0, replicationFactor);
+        // In slot-based system, use the slot owner and additional nodes
+        const slot = this.slotManager.keyToSlot(key);
+        const primaryNode = this.slotManager.getNodeForSlot(slot);
+        const allNodes = Array.from(this.nodes.keys());
+        
+        // Filter out primary node and self, then take replicationFactor nodes
+        return allNodes
+            .filter(nodeId => nodeId !== primaryNode && nodeId !== this.nodeId)
+            .slice(0, replicationFactor);
     }
 
     // Handle cluster topology changes
